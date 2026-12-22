@@ -1,3 +1,5 @@
 __pycache__/
 softmax
 *.o
+libsoftmax.so
+/bench_t4.csv

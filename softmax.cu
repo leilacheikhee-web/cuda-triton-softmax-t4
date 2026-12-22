@@ -1,10 +1,13 @@
 // softmax.cu: row-wise softmax, three CUDA versions (3-pass, online, single-pass in registers).
 // Build and run on a Colab T4:  nvcc -O3 -arch=sm_75 softmax.cu -o softmax && ./softmax
+// Build as a library for bench_all.py:
+//   nvcc -O3 -arch=sm_75 -shared -Xcompiler -fPIC -DSOFTMAX_NO_MAIN softmax.cu -o libsoftmax.so
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
 #include <vector>
 #include <random>
+#include <cstdint>
 #include <cuda_runtime.h>
 
 #define CUDA_CHECK(call)                                                       \
@@ -122,117 +125,88 @@ __global__ void softmax_rows_online(const float* __restrict__ x, float* __restri
 // exactly what the Triton kernel does with x = tl.load(...). Max, exp and sum all run on
 // the register copy, and exp is computed once per element instead of twice.
 //
-// VEC   = floats per load (4 uses float4, a 16-byte load; needs cols % 4 == 0, like Triton's
-//         vectorized loads). 1 is the fallback for odd row lengths such as 781.
-// ITEMS = loads per thread. Fixed at compile time so v[][] lives in registers, the same
+// Loads are float4 (16 bytes per instruction). A float4 load needs a 16-byte aligned address,
+// and when n_cols is not a multiple of 4 (781, 2049) most rows do not start on one. So each
+// row is split into a HEAD of 0 to 3 floats up to the first aligned address, an aligned BODY
+// of float4s, and a TAIL of 0 to 3 floats. Triton makes the same split for you when it
+// vectorises a masked tl.load.
+//
+// ITEMS = float4 loads per thread, fixed at compile time so v[][] lives in registers: the same
 //         reason Triton needs BLOCK_SIZE as a tl.constexpr.
+// TPR   = threads per row: 32 (one warp per row) or the block size (one block per row).
+template <int ITEMS, int TPR>
+__device__ __forceinline__ void softmax_row_regs(const float* __restrict__ row,
+                                                 float* __restrict__ out, int n_cols, int t,
+                                                 float* smem) {
+  // x and y come from separate cudaMalloc calls (256-byte aligned) and use the same row
+  // offset, so row and out always have the same misalignment.
+  const int mis = static_cast<int>((reinterpret_cast<uintptr_t>(row) >> 2) & 3);
+  const int head = min((4 - mis) & 3, n_cols);
+  const int n_vec = (n_cols - head) >> 2;
+  const int tail_start = head + 4 * n_vec;
+  const int tail = n_cols - tail_start;
+  const float4* vrow = reinterpret_cast<const float4*>(row + head);
+  float4* vout = reinterpret_cast<float4*>(out + head);
 
-// 3a. Short rows (up to 1024 columns): one WARP per row, 8 rows per block of 256 threads.
-//     The reduction is pure warp shuffles: no shared memory and no __syncthreads().
-template <int VEC, int ITEMS>
-__global__ void softmax_warp_regs(const float* __restrict__ x, float* __restrict__ y,
-                                  int n_rows, int n_cols) {
-  const int lane = threadIdx.x & 31;
-  const int row_id = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  if (row_id >= n_rows) return;  // whole warp exits together, so the shuffles stay safe
-  const float* row = x + static_cast<size_t>(row_id) * n_cols;
-  float* out = y + static_cast<size_t>(row_id) * n_cols;
-
-  float v[ITEMS][VEC];
-  float m = -INFINITY;
+  // Masked loads: out-of-range slots get -inf, like other=-float("inf").
+  float h = (t < head) ? row[t] : -INFINITY;
+  float tl = (t < tail) ? row[tail_start + t] : -INFINITY;
+  float v[ITEMS][4];
+  float m = fmaxf(h, tl);
 #pragma unroll
   for (int k = 0; k < ITEMS; ++k) {
-    const int c = (lane + k * 32) * VEC;  // neighbouring lanes read neighbouring addresses
-    if (c < n_cols) {                     // the mask, like mask = offs < n_cols
-      if constexpr (VEC == 4) {
-        const float4 q = *reinterpret_cast<const float4*>(row + c);
-        v[k][0] = q.x; v[k][1] = q.y; v[k][2] = q.z; v[k][3] = q.w;
-      } else {
-        v[k][0] = row[c];
-      }
+    const int vi = t + k * TPR;  // neighbouring threads read neighbouring 16-byte chunks
+    if (vi < n_vec) {
+      const float4 q = vrow[vi];
+      v[k][0] = q.x; v[k][1] = q.y; v[k][2] = q.z; v[k][3] = q.w;
     } else {
-#pragma unroll
-      for (int j = 0; j < VEC; ++j) v[k][j] = -INFINITY;  // like other=-float("inf")
+      v[k][0] = v[k][1] = v[k][2] = v[k][3] = -INFINITY;
     }
 #pragma unroll
-    for (int j = 0; j < VEC; ++j) m = fmaxf(m, v[k][j]);
+    for (int j = 0; j < 4; ++j) m = fmaxf(m, v[k][j]);
   }
-  m = warp_max(m);  // tl.max(x, axis=0)
+  m = (TPR == 32) ? warp_max(m) : block_reduce<true>(m, smem);  // tl.max(x, axis=0)
 
-  float s = 0.0f;
+  h = expf(h - m);  // exp(-inf) = 0, so empty slots add nothing
+  tl = expf(tl - m);
+  float s = h + tl;
 #pragma unroll
   for (int k = 0; k < ITEMS; ++k)
 #pragma unroll
-    for (int j = 0; j < VEC; ++j) { v[k][j] = expf(v[k][j] - m); s += v[k][j]; }  // exp(-inf) = 0
-  s = warp_sum(s);  // tl.sum(num, axis=0)
+    for (int j = 0; j < 4; ++j) { v[k][j] = expf(v[k][j] - m); s += v[k][j]; }
+  s = (TPR == 32) ? warp_sum(s) : block_reduce<false>(s, smem);  // tl.sum(num, axis=0)
 
   const float inv = 1.0f / s;
+  if (t < head) out[t] = h * inv;
+  if (t < tail) out[tail_start + t] = tl * inv;
 #pragma unroll
   for (int k = 0; k < ITEMS; ++k) {
-    const int c = (lane + k * 32) * VEC;
-    if (c < n_cols) {
-      if constexpr (VEC == 4) {
-        *reinterpret_cast<float4*>(out + c) =
-            make_float4(v[k][0] * inv, v[k][1] * inv, v[k][2] * inv, v[k][3] * inv);
-      } else {
-        out[c] = v[k][0] * inv;
-      }
-    }
+    const int vi = t + k * TPR;
+    if (vi < n_vec) vout[vi] = make_float4(v[k][0] * inv, v[k][1] * inv, v[k][2] * inv, v[k][3] * inv);
   }
+}
+
+// 3a. Short rows (up to 1,024 columns): one WARP per row, 8 rows per block of 256 threads.
+//     The reduction is pure warp shuffles: no shared memory and no __syncthreads().
+template <int ITEMS>
+__global__ void softmax_warp_regs(const float* __restrict__ x, float* __restrict__ y,
+                                  int n_rows, int n_cols) {
+  const int row_id = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (row_id >= n_rows) return;  // the whole warp exits together, so the shuffles stay safe
+  const size_t off = static_cast<size_t>(row_id) * n_cols;
+  softmax_row_regs<ITEMS, 32>(x + off, y + off, n_cols, threadIdx.x & 31, nullptr);
 }
 
 // 3b. Long rows: one BLOCK per row (as before), but each thread keeps its slice in registers.
-template <int VEC, int ITEMS, int BLOCK>
+template <int ITEMS, int BLOCK>
 __global__ void __launch_bounds__(BLOCK) softmax_block_regs(const float* __restrict__ x,
                                                             float* __restrict__ y, int n_cols) {
   __shared__ float smem[32];
-  const float* row = x + static_cast<size_t>(blockIdx.x) * n_cols;
-  float* out = y + static_cast<size_t>(blockIdx.x) * n_cols;
-
-  float v[ITEMS][VEC];
-  float m = -INFINITY;
-#pragma unroll
-  for (int k = 0; k < ITEMS; ++k) {
-    const int c = (threadIdx.x + k * BLOCK) * VEC;
-    if (c < n_cols) {
-      if constexpr (VEC == 4) {
-        const float4 q = *reinterpret_cast<const float4*>(row + c);
-        v[k][0] = q.x; v[k][1] = q.y; v[k][2] = q.z; v[k][3] = q.w;
-      } else {
-        v[k][0] = row[c];
-      }
-    } else {
-#pragma unroll
-      for (int j = 0; j < VEC; ++j) v[k][j] = -INFINITY;
-    }
-#pragma unroll
-    for (int j = 0; j < VEC; ++j) m = fmaxf(m, v[k][j]);
-  }
-  m = block_reduce<true>(m, smem);
-
-  float s = 0.0f;
-#pragma unroll
-  for (int k = 0; k < ITEMS; ++k)
-#pragma unroll
-    for (int j = 0; j < VEC; ++j) { v[k][j] = expf(v[k][j] - m); s += v[k][j]; }
-  s = block_reduce<false>(s, smem);
-
-  const float inv = 1.0f / s;
-#pragma unroll
-  for (int k = 0; k < ITEMS; ++k) {
-    const int c = (threadIdx.x + k * BLOCK) * VEC;
-    if (c < n_cols) {
-      if constexpr (VEC == 4) {
-        *reinterpret_cast<float4*>(out + c) =
-            make_float4(v[k][0] * inv, v[k][1] * inv, v[k][2] * inv, v[k][3] * inv);
-      } else {
-        out[c] = v[k][0] * inv;
-      }
-    }
-  }
+  const size_t off = static_cast<size_t>(blockIdx.x) * n_cols;
+  softmax_row_regs<ITEMS, BLOCK>(x + off, y + off, n_cols, threadIdx.x, smem);
 }
 
-// Launchers. Every kernel is called through the same signature so main() can test them alike.
+// Launchers. Every kernel is called through the same signature so it can be tested alike.
 using Launcher = void (*)(const float*, float*, int, int);
 
 static void launch_3pass(const float* x, float* y, int rows, int cols) {
@@ -242,46 +216,46 @@ static void launch_online(const float* x, float* y, int rows, int cols) {
   softmax_rows_online<<<rows, THREADS>>>(x, y, cols);
 }
 
-template <int VEC, int ITEMS>
+template <int ITEMS>
 static void warp_regs(const float* x, float* y, int rows, int cols) {
   constexpr int ROWS_PER_BLOCK = THREADS / 32;
-  softmax_warp_regs<VEC, ITEMS><<<(rows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK, THREADS>>>(x, y, rows, cols);
+  softmax_warp_regs<ITEMS><<<(rows + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK, THREADS>>>(x, y, rows, cols);
 }
-
-template <int VEC, int ITEMS>
+template <int ITEMS>
 static void block_regs(const float* x, float* y, int rows, int cols) {
-  softmax_block_regs<VEC, ITEMS, THREADS><<<rows, THREADS>>>(x, y, cols);
+  softmax_block_regs<ITEMS, THREADS><<<rows, THREADS>>>(x, y, cols);
 }
 
-// Picks the smallest compile-time ITEMS that covers the row. Triton does the same choice
+// Picks the smallest compile-time ITEMS that covers the row. Triton makes the same choice
 // when it rounds n_cols up to BLOCK_SIZE = next_power_of_2(n_cols).
-template <int VEC>
-static bool launch_regs_vec(const float* x, float* y, int rows, int cols) {
-  if (cols <= 1024) {
-    const int need = (cols + 32 * VEC - 1) / (32 * VEC);
-    if (need <= 1) warp_regs<VEC, 1>(x, y, rows, cols);
-    else if (need <= 2) warp_regs<VEC, 2>(x, y, rows, cols);
-    else if (need <= 4) warp_regs<VEC, 4>(x, y, rows, cols);
-    else if (need <= 8) warp_regs<VEC, 8>(x, y, rows, cols);
-    else if (need <= 16) warp_regs<VEC, 16>(x, y, rows, cols);
-    else warp_regs<VEC, 32>(x, y, rows, cols);
-    return true;
-  }
-  const int need = (cols + THREADS * VEC - 1) / (THREADS * VEC);
-  if (need <= 2) block_regs<VEC, 2>(x, y, rows, cols);
-  else if (need <= 4) block_regs<VEC, 4>(x, y, rows, cols);
-  else if (need <= 8) block_regs<VEC, 8>(x, y, rows, cols);
-  else if (need <= 16) block_regs<VEC, 16>(x, y, rows, cols);
-  else return false;  // row too long for registers
-  return true;
-}
-
 static void launch_regs(const float* x, float* y, int rows, int cols) {
-  const bool ok = (cols % 4 == 0) ? launch_regs_vec<4>(x, y, rows, cols)
-                                  : launch_regs_vec<1>(x, y, rows, cols);
-  if (!ok) launch_online(x, y, rows, cols);  // falls back to 2 reads for very long rows
+  const int n_vec = cols / 4;  // upper bound on float4 loads per row
+  if (cols <= 1024) {
+    const int need = (n_vec + 31) / 32;
+    if (need <= 1) warp_regs<1>(x, y, rows, cols);
+    else if (need <= 2) warp_regs<2>(x, y, rows, cols);
+    else if (need <= 4) warp_regs<4>(x, y, rows, cols);
+    else warp_regs<8>(x, y, rows, cols);
+    return;
+  }
+  const int need = (n_vec + THREADS - 1) / THREADS;
+  if (need <= 2) block_regs<2>(x, y, rows, cols);
+  else if (need <= 4) block_regs<4>(x, y, rows, cols);
+  else if (need <= 8) block_regs<8>(x, y, rows, cols);
+  else if (need <= 16) block_regs<16>(x, y, rows, cols);
+  else launch_online(x, y, rows, cols);  // rows over 16,384 columns: too long for registers
 }
 
+// C entry point, so Python can time these kernels with the same timer as Triton
+// (build with -shared -DSOFTMAX_NO_MAIN, see bench_all.py). Returns a cudaError_t code.
+extern "C" int softmax_launch(int which, const float* x, float* y, int rows, int cols) {
+  const Launcher launchers[] = {launch_3pass, launch_online, launch_regs};
+  if (which < 0 || which > 2) return static_cast<int>(cudaErrorInvalidValue);
+  launchers[which](x, y, rows, cols);
+  return static_cast<int>(cudaGetLastError());
+}
+
+#ifndef SOFTMAX_NO_MAIN
 static void softmax_cpu(const std::vector<float>& x, std::vector<double>& y, int rows, int cols) {
   for (int r = 0; r < rows; ++r) {
     const float* row = &x[static_cast<size_t>(r) * cols];
@@ -330,6 +304,42 @@ static bool run_kernel(const char* name, Launcher launch, const float* d_x, floa
   return true;
 }
 
+// Correctness only, no timing: many awkward row lengths, including ones that are not a
+// multiple of 4 and one past the register limit (16,385 falls back to the online kernel).
+static bool check_odd_sizes() {
+  const int rows = 37;
+  const int sizes[] = {1, 3, 5, 31, 33, 127, 1023, 1025, 4097, 16383, 16385};
+  const char* names[] = {"3-pass", "online", "1-pass"};
+  std::mt19937 gen(1);
+  std::normal_distribution<float> dist(0.0f, 3.0f);
+  for (int cols : sizes) {
+    const size_t n = static_cast<size_t>(rows) * cols;
+    std::vector<float> h_x(n), h_y(n);
+    std::vector<double> ref(n);
+    for (auto& v : h_x) v = dist(gen);
+    softmax_cpu(h_x, ref, rows, cols);
+    float *d_x = nullptr, *d_y = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, n * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_y, n * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+    for (int k = 0; k < 3; ++k) {
+      CUDA_CHECK(cudaMemset(d_y, 0, n * sizeof(float)));
+      CUDA_CHECK(static_cast<cudaError_t>(softmax_launch(k, d_x, d_y, rows, cols)));
+      CUDA_CHECK(cudaMemcpy(h_y.data(), d_y, n * sizeof(float), cudaMemcpyDeviceToHost));
+      double max_err = 0.0;
+      for (size_t i = 0; i < n; ++i) max_err = std::fmax(max_err, std::fabs(h_y[i] - ref[i]));
+      if (!(max_err <= 1e-5)) {
+        fprintf(stderr, "FAILED odd-size check: %s cols=%d max_abs_err=%g\n", names[k], cols, max_err);
+        return false;
+      }
+    }
+    CUDA_CHECK(cudaFree(d_x));
+    CUDA_CHECK(cudaFree(d_y));
+  }
+  printf("Odd-size check passed (1 to 16,385 columns, all 3 kernels).\n");
+  return true;
+}
+
 int main() {
   const int rows = 4096;
   const int col_sizes[] = {128, 781, 1024, 2049, 4096, 8192, 16384};  // 781 and 2049 test odd lengths
@@ -339,6 +349,7 @@ int main() {
   cudaDeviceProp prop;
   CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
   printf("GPU: %s\n", prop.name);
+  if (!check_odd_sizes()) return 1;
   printf("%-8s %8s %8s %12s %10s %8s\n", "kernel", "rows", "cols", "max_abs_err", "time_us", "GB/s");
 
   for (int cols : col_sizes) {
@@ -363,3 +374,4 @@ int main() {
   printf("All sizes passed.\n");
   return 0;
 }
+#endif  // SOFTMAX_NO_MAIN
