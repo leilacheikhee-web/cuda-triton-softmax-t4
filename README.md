@@ -14,6 +14,8 @@ The same row-wise softmax written four ways (CUDA 3-pass, CUDA online, CUDA sing
 | `softmax_triton.py` | The Triton kernel, a correctness check against `torch.softmax` in float64, and its own benchmark |
 | `bench_all.py` | Times all five kernels with `triton.testing.do_bench` (L2 cleared before every launch), 5 runs, and writes `bench_t4.csv` |
 | `plot_results.py` | Draws the chart from `results/bench_t4.csv` |
+| `softmax_hip.cpp` | The three kernels ported to AMD ROCm HIP for the MI300X (64-lane wavefronts) |
+| `bench_all_amd.py` | The fair benchmark for AMD, with the HIP kernels in place of the CUDA ones |
 | `results/bench_t4.txt`, `results/bench_t4.csv` | The fair comparison, the main result |
 | `results/cuda_t4.txt` | Raw output of `softmax.cu` on its own (CUDA events, L2 not cleared) |
 | `results/triton_t4.txt` | Raw output of `softmax_triton.py` on its own |
@@ -55,6 +57,25 @@ On Colab, choose Runtime, Change runtime type, T4 GPU, upload `softmax.cu`, `sof
 | 256 threads per block | `num_warps=4`, `8` or `16` | Threads per unit of work |
 | `extern "C" softmax_launch` called through `ctypes` | `softmax_kernel[(n_rows,)](...)` | Lets one Python timer measure both |
 
+## AMD MI300X port (built, not yet run)
+
+`softmax_hip.cpp` is the same three kernels in ROCm HIP for the MI300X (CDNA3, `gfx942`), and `bench_all_amd.py` is the same fair benchmark for AMD. Both build cleanly with `hipcc --offload-arch=gfx942` (ROCm 5.7 toolchain) with no register spills (19 to 100 VGPRs per kernel). **They have not run on an MI300X yet, so there are no AMD numbers here.**
+
+```bash
+hipcc -O3 --offload-arch=gfx942 softmax_hip.cpp -o softmax_hip && ./softmax_hip 32768
+python bench_all_amd.py 32768
+```
+
+| CUDA on the T4 | HIP on the MI300X | Triton on both |
+|---|---|---|
+| Warp of 32 threads | Wavefront of 64 threads (`WAVE = 64`) | `num_warps` counts warps on NVIDIA and 64-wide wavefronts on AMD |
+| `__shfl_xor_sync(0xffffffff, v, off)`, 5 steps | `__shfl_xor(v, off)`, 6 steps, no mask | Hidden inside `tl.max` / `tl.sum` |
+| One warp per row: 8 rows per 256-thread block | One wavefront per row: 4 rows per 256-thread block | One program per row |
+| Shared memory, `__shared__` | LDS (local data share), same `__shared__` keyword | Managed by the compiler |
+| Registers per thread | VGPRs per lane | Managed by the compiler |
+| `nvcc -arch=sm_75` | `hipcc --offload-arch=gfx942` | Same `softmax_triton.py`, compiled for each GPU |
+| 4 MB L2 | 256 MB Infinity Cache, so the AMD run uses 32,768 rows to measure memory, not cache | Same |
+
 ## Method
 
 - Hardware: Tesla T4, 15,360 MiB, driver 580.82.07, Google Colab.
@@ -92,4 +113,4 @@ On Colab, choose Runtime, Change runtime type, T4 GPU, upload `softmax.cu`, `sof
 ## Next
 
 1. Find what `torch.softmax` does differently at 128 and 4,096 columns, using Nsight Compute on the T4.
-2. Rerun the same kernels on an AMD MI300X with ROCm and compare the two architectures.
+2. Run `softmax_hip.cpp` and `bench_all_amd.py` on an MI300X and compare the two architectures.

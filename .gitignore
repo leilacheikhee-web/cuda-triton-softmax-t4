@@ -3,3 +3,6 @@ softmax
 *.o
 libsoftmax.so
 /bench_t4.csv
+libsoftmax_hip.so
+softmax_hip
+/bench_mi300x.csv
