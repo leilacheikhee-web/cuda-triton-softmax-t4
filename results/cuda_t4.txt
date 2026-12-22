@@ -1,0 +1,21 @@
+name, driver_version, memory.total [MiB]
+Tesla T4, 580.82.07, 15360 MiB
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+1e58ac34dcf52ee1c0ba2bd9ba406cb6c26281218a97f07ef3c5c3c902666a39  softmax.cu
+4b7c9503adba3e50e61312bfbe7cd87e03d9ad79d0b395306aedeaba03ab6b80  softmax_triton.py
+GPU: Tesla T4
+kernel       rows     cols  max_abs_err    time_us     GB/s
+3-pass       4096      128     2.49e-07       70.9     59.2
+online       4096      128     2.49e-07       94.1     44.6
+3-pass       4096      781     2.76e-07      194.3    131.7
+online       4096      781     2.76e-07      199.2    128.5
+3-pass       4096     1024     1.78e-07      197.9    169.6
+online       4096     1024     1.78e-07      237.2    141.5
+3-pass       4096     4096     3.10e-07      933.0    143.8
+online       4096     4096     3.10e-07      771.6    173.9
+3-pass       4096     8192     3.17e-07     2219.8    120.9
+online       4096     8192     3.17e-07     1684.6    159.3
+3-pass       4096    16384     2.99e-07     4700.5    114.2
+online       4096    16384     2.99e-07     3478.6    154.3
+All sizes passed.
