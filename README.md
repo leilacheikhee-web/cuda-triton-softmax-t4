@@ -44,7 +44,7 @@ On Colab, choose Runtime, Change runtime type, T4 GPU, upload `softmax.cu`, `sof
 | CUDA (`softmax.cu`) | Triton (`softmax_triton.py`) | Why it matters |
 |---|---|---|
 | One block per row, `blockIdx.x` | One program per row, `tl.program_id(0)` | Same unit of parallel work |
-| One warp per row for short rows, `row_id = blockIdx.x * 8 + threadIdx.x / 32` | No direct knob; Triton keeps one program per row and you pick `num_warps` | This is why my kernel wins at 128 columns and Triton does not |
+| One warp per row for short rows, `row_id = blockIdx.x * 8 + threadIdx.x / 32` | No direct knob; Triton keeps one program per row and you pick `num_warps` | Keeps all 32 threads busy on a 128-value row; with the cache cleared both reach about 187 GB/s at 128 columns |
 | `float v[ITEMS][4]` held in registers | `x = tl.load(...)`: a block of values the compiler keeps in registers | Each element is read from memory once |
 | `ITEMS` as a template parameter | `BLOCK_SIZE: tl.constexpr` | Sizes must be known at compile time to live in registers |
 | Launcher picks the smallest `ITEMS` that covers the row | `BLOCK_SIZE = triton.next_power_of_2(n_cols)` | Same rounding up, then masking |
