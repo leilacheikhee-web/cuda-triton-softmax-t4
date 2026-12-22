@@ -40,7 +40,7 @@ def check(device: str, shapes) -> None:
         print(f"ok  rows={rows:5d} cols={cols:6d} max_abs_err={err:.2e}")
 
 
-def bench(rows: int = 4096, col_sizes=(128, 781, 1024, 4096, 8192, 16384)) -> None:
+def bench(rows: int = 4096, col_sizes=(128, 781, 1024, 2049, 4096, 8192, 16384)) -> None:
     print(f"GPU: {torch.cuda.get_device_name()}")
     print(f"{'cols':>8} {'triton_us':>10} {'torch_us':>10} {'triton_GB/s':>12} {'torch_GB/s':>11}")
     for cols in col_sizes:
@@ -54,7 +54,7 @@ def bench(rows: int = 4096, col_sizes=(128, 781, 1024, 4096, 8192, 16384)) -> No
 
 if __name__ == "__main__":
     if torch.cuda.is_available():
-        check("cuda", [(4096, c) for c in (128, 781, 1024, 4096, 8192, 16384)])
+        check("cuda", [(4096, c) for c in (128, 781, 1024, 2049, 4096, 8192, 16384)])
         bench()
     else:
         # No GPU: run Triton's interpreter on the CPU (set TRITON_INTERPRET=1 before running).
