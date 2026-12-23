@@ -114,3 +114,7 @@ python bench_all_amd.py 32768
 
 1. Find what `torch.softmax` does differently at 128 and 4,096 columns, using Nsight Compute on the T4.
 2. Run `softmax_hip.cpp` and `bench_all_amd.py` on an MI300X and compare the two architectures.
+
+## Related
+
+- [The Darija tokenizer tax](https://github.com/leilacheikhee-web/darija-tokenizer-tax): how many more tokens Moroccan Darija costs than English on 11 LLM tokenizers, and a Darija-aware tokenizer that closes most of the gap.
