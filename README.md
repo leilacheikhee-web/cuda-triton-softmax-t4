@@ -6,6 +6,10 @@ The same row-wise softmax written four ways (CUDA 3-pass, CUDA online, CUDA sing
 
 ![Effective bandwidth by row length](results/bandwidth_t4.png)
 
+## How it fits together
+
+![Softmax benchmark pipeline](results/softmax_pipeline.svg)
+
 ## Files
 
 | File | What it is |
