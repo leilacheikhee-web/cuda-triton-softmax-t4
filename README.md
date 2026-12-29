@@ -122,3 +122,14 @@ python bench_all_amd.py 32768
 ## Related
 
 - [The Darija tokenizer tax](https://github.com/leilacheikhee-web/darija-tokenizer-tax): how many more tokens Moroccan Darija costs than English on 11 LLM tokenizers, and a Darija-aware tokenizer that closes most of the gap.
+
+## Tests
+
+```bash
+python -m pytest -q
+```
+
+- `tests/test_split_model.py` runs anywhere: it checks, in NumPy, that the head/body/tail split covers every row once with an aligned body for all four misalignments, and that the online max-and-sum recurrence matches a float64 softmax. It tests the algorithms, not the kernels.
+- `tests/test_kernels_gpu.py` needs a CUDA GPU and `nvcc` (Colab T4) and is skipped otherwise. It checks all three CUDA kernels and the Triton kernel against float64 at 16 row lengths from 1 to 16,385, on inputs up to 1,000 in size, and that rows sum to 1.
+- To check a kernel of your own, export `extern "C" int student_softmax(const float* x, float* y, int rows, int cols)` from a shared library and run `STUDENT_SO=./libstudent.so python -m pytest -q -k student`.
+- Known limitation, not tested: `cuda_1pass` assumes `x` and `y` share the same 16-byte misalignment, which holds for separate `cudaMalloc` or PyTorch allocations but not for a `y` view offset by one float.
